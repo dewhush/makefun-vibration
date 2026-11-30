@@ -97,8 +97,13 @@ def active_mask(vals):
             best_gap, best_k = gap, k
     mask = [True] * n
     if best_k is not None and best_gap >= 2.5:
-        for k in range(best_k + 1):
-            mask[order[k]] = False
+        # Guard: a genuine low baseline before a big step is not a
+        # floor. A floor cluster sits far below the overall median;
+        # a pre-step baseline (even 3x below the new level) does not.
+        low_med = median([vals[order[k]] for k in range(best_k + 1)])
+        if low_med < 0.2 * median(vals):
+            for k in range(best_k + 1):
+                mask[order[k]] = False
     return mask
 
 
@@ -193,6 +198,11 @@ def classify(ts_all, vs_all):
             k -= 1
         tail = na - k
         if 2 <= tail <= 5 and k >= 6:
+            # A restart transient decays back toward base; a genuine
+            # departure is still elevated at the last reading.
+            tail_peak = max(sm[k:])
+            if sm[-1] <= base + 0.5 * (tail_peak - base):
+                return False
             mid_t = 0.5 * (ta[k - 1] + ta[k])
             if ta[-1] - mid_t < 7:
                 return True
@@ -226,11 +236,35 @@ def classify(ts_all, vs_all):
         b = pk
         while b < na - 1 and sm[b + 1] > half:
             b += 1
+        # Recurring excursions to the same high level across the whole
+        # series are operating levels, not one spike. A genuine spike's
+        # excursions (noise may split them) cluster in one region.
+        run_bounds = []
+        above = False
+        for i2, v in enumerate(sm):
+            if v > half and not above:
+                run_bounds.append([i2, i2])
+                above = True
+            elif v > half:
+                run_bounds[-1][1] = i2
+            else:
+                above = False
+        if len(run_bounds) >= 3 and (
+            run_bounds[0][0] < 0.25 * na and run_bounds[-1][1] > 0.75 * na
+            or len(run_bounds) >= 5
+        ):
+            a = b = -1  # not a spike; fall through to level analysis
         local_base = median(sm[max(0, a - 20):a]) if a >= 3 else early
         post_base = median(sm[b + 1:b + 21]) if b + 1 < na else late
         recovered = post_base - local_base <= 0.5 * (mid_peak - local_base)
         if b - a + 1 >= 3 and ta[b] - ta[a] >= 2 and recovered and b < na - 3:
             onset_idx = departure_idx(local_base, mid_peak, a)
+            # Refine on raw readings (smoothing lags the departure).
+            lvl = local_base + 0.25 * (mid_peak - local_base)
+            for i in range(max(0, onset_idx - 4), min(na - 1, onset_idx + 4) + 1):
+                if va[i] > lvl:
+                    onset_idx = i
+                    break
             if confirmed(onset_idx):
                 return "spike_recovery", ta[onset_idx]
             return "no_change", None
@@ -240,6 +274,17 @@ def classify(ts_all, vs_all):
         if rule_c():
             return "insufficient_data", None
         return "no_change", None
+
+    # --- Recurring operating levels ------------------------------------------
+    # If readings in the first 14 days already sit at the late level a
+    # good part of the time, the "rise" is a recurring operating level,
+    # not a baseline change (a genuine step's first 14 days are all at
+    # the old level unless it starts too early to confirm anyway).
+    early_win = [v for t, v in zip(ta, sm) if t <= ta[0] + 14]
+    if len(early_win) >= 6:
+        at_late = sum(1 for v in early_win if abs(v - late) <= thresh)
+        if at_late >= 0.3 * len(early_win):
+            return "no_change", None
 
     # --- Upward change: shape first, then onset ------------------------------
     k = best_step_split(ta, sm)
@@ -260,8 +305,20 @@ def classify(ts_all, vs_all):
     end_post = median(post_v[-max(3, m // 5):])
     slope2 = linfit_slope(post_t[m // 2:], post_v[m // 2:])
     span2 = post_t[-1] - post_t[m // 2]
-    still_rising = (end_post - mid_post > max(thresh, 0.3 * rise)
-                    and slope2 * span2 > 0.4 * (end_post - mid_post))
+    # Thirds of the post group: a genuine continuing rise climbs
+    # through all three; oscillation between operating levels does not.
+    t1 = median(post_v[: max(1, m // 3)])
+    t2 = median(post_v[m // 3: max(m // 3 + 1, 2 * m // 3)])
+    t3 = median(post_v[2 * m // 3:])
+    climbing = t3 > t2 > t1 and (t3 - t1) > max(thresh, 0.2 * rise)
+    still_rising = (
+        (end_post - mid_post > max(thresh, 0.3 * rise)
+         and slope2 * span2 > 0.4 * (end_post - mid_post))
+        # A rise that slows but keeps climbing to the end.
+        or (climbing and slope2 > 0
+            and slope2 * span2 > 0.5 * (end_post - mid_post)
+            and end_post - mid_post > max(thresh, 0.15 * rise))
+    )
 
     sigma_sm = sigma / math.sqrt(5) if sigma > 0 else 0.0
     if still_rising:
@@ -343,6 +400,19 @@ def classify(ts_all, vs_all):
                 jump_v, jump_i = dv, i
         if jump_i is not None and jump_v >= 0.4 * shift:
             onset_idx = jump_i - 2
+
+    # Refine onset on the raw series: median smoothing lags the true
+    # departure by a reading or two, which matters when readings are
+    # sparse. Take the first raw reading near the smoothed onset that
+    # is clearly above the pre level.
+    if shift > 0:
+        lvl = pre_level + 0.25 * shift
+        lo_i = max(0, onset_idx - 4)
+        hi_i = min(na - 1, onset_idx + 4)
+        for i in range(lo_i, hi_i + 1):
+            if va[i] > lvl:
+                onset_idx = i
+                break
 
     if not confirmed(onset_idx):
         if rule_c():
