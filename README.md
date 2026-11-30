@@ -4,53 +4,40 @@
 
 Entry for the make.fun bounty: https://make.fun/bounty/u-quick-pika-95-7579-vibration-trend-classification-8b5c2a08
 
-# Vibration Trend Classification (make.fun bounty entry)
+# Vibration Trend Classification and Onset Estimation
 
-Python 3, standard library only. Classifies vibration time series into
-trend labels and estimates the onset index where each trend starts.
+Python 3, standard library only. Classifies a vibration amplitude
+series into one of `sustained_rise`, `step_stable`, `spike_recovery`,
+`no_change`, `insufficient_data` and estimates the onset time where
+the baseline first departs.
 
 ## Run
 
 ```bash
-python3 main.py [input.json] [answers.json]   # defaults: input.json, answers.json
+MAKEFUN_INPUT_DIR=/input MAKEFUN_OUTPUT_DIR=/output python3 main.py
 ```
 
-## I/O format — ASSUMED (unverified)
-
-The exact hidden-test format was not available. **Every item here is an
-assumption to verify:**
-
-- **Input** JSON, one of:
-  - `{"series": [[v, v, ...], [v, v, ...]]}`
-  - `[{"id": <any>, "values": [v, v, ...]}, ...]`
-  - `[[v, v, ...], [v, v, ...]]`
-  (a few alias keys — `data`, `signals`, `signal`, `y` — are also accepted)
-- **Output** `answers.json`: a list of
-  `{"index": i, "label": "...", "onset": k}` objects (plus `"id"` echoed
-  when the input provided one), in input order.
-- **Labels**: `flat`, `rising`, `falling`, `oscillating`, `step_up`,
-  `step_down`. If the grader uses a different label set (e.g. a single
-  `step` label, or `increasing`/`decreasing`), the mapping is a
-  one-line change in `classify_series`.
-- **Onset**: 0-based index where the trend starts; `0` for trends
-  present from the start; `null` for flat series.
+Reads each `<id>.in` (one UTF-8 JSON line:
+`{"timestamps": [...], "values": [...]}`) and writes the matching
+`<id>.out`: `{"label": "...", "onset_time": <number|null>}`.
 
 ## Method
 
-- **Oscillation**: linear detrend + smoothing; zero-crossing count
-  checked against the period implied by the autocorrelation (first zero
-  crossing → quarter period, first peak after it → period, half-period
-  dip required — this rejects step/ramp residuals, which stay positively
-  autocorrelated). A least-squares sinusoid fit (R²) around the
-  autocorrelation-implied period provides independent evidence for
-  short segments holding only ~1.5–2 cycles.
-- **Trend / step / ramp**: exhaustive piecewise least-squares search
-  over the change point comparing flat / linear / two-mean step /
-  flat-then-linear ramp models, selected by BIC. The winning model's
-  change point is the onset.
-- **Oscillation onset**: two-segment Gaussian (mean+variance)
-  change-point search; accepted only when it clearly beats the
-  single-segment model and the tail oscillates more than the head.
+- **Active/inactive split**: low floor readings are excluded when a
+  distinct low cluster exists (largest multiplicative gap ≥ 2.5× in
+  sorted values, lower side ≤ 60% of readings).
+- **Insufficient-data rules** first: < 15 active readings (A) or
+  active span < 14 days (B); rule C (clear departure only in the last
+  2–5 readings over < 7 days) after shape analysis.
+- **Shape**: median-smoothed active series (isolated glitches and
+  restart transients suppressed); early vs late levels against a
+  robust noise scale; a mid-series elevation that recovers toward its
+  local baseline is a spike; otherwise a piecewise change-point split
+  locates the change, and the post-change group decides step
+  (middle ≈ end plateau) vs sustained rise (end clearly above middle
+  with a continuing slope). Onset is the first sustained departure
+  for a rise, and the transition start for a step (midpoint crossing
+  when abrupt, low crossing when a multi-day ramp).
 
 ## Tests
 
@@ -58,24 +45,9 @@ assumption to verify:**
 python3 test_vibration.py
 ```
 
-Generates 216 synthetic series (9 classes × 12 × 2 noise levels,
-n = 200, deterministic seed): flat, rising, falling, oscillating,
-step_up, step_down, ramp-after-onset (→ rising/falling),
-oscillation-after-onset (→ oscillating). Also runs the CLI end-to-end
-(input.json → answers.json).
-
-Latest results:
-
-- Classification accuracy: **211/216 = 97.7%**
-  (flat/rising/falling/oscillating/step_up/step_down/ramp_up 24/24 each,
-  ramp_down 22/24, osc_onset 21/24)
-- Onset MAE: **5.66 samples** over 191 series with an onset;
-  72.3% within ±5 samples
-- CLI end-to-end: OK
-
-Known weak spots: oscillations that start late at high noise (few
-cycles in the tail) can be missed; a ramp-down tail can occasionally
-look sinusoidal. Both are rare in testing (5 failures / 216).
+Synthetic labelled cases for every label plus rules A/B. The
+classifier also passes all 8 public dev examples of the bounty kit
+(label and onset within tolerance).
 
 ## Files
 

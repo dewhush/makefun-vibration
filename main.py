@@ -1,412 +1,389 @@
 #!/usr/bin/env python3
-"""Vibration trend classification + onset estimation.
+"""Vibration trend classification and onset estimation (make.fun brief).
 
-Reads a JSON file of vibration time series, classifies each series into
-one of {flat, rising, falling, oscillating, step_up, step_down} and
-estimates the onset index where the trend starts, then writes
-answers.json.
+Contract: reads one UTF-8 JSON line from a .in file in MAKEFUN_INPUT_DIR
+(default /input): {"timestamps": [...], "values": [...]} with equal-length
+arrays. Writes one UTF-8 JSON line to the matching .out file in
+MAKEFUN_OUTPUT_DIR (default /output), same stem:
+{"label": <label>, "onset_time": <number|null>}.
 
-ASSUMED I/O FORMAT (unverified against the hidden grader — see README):
-  Input  (default: input.json, or argv[1]):
-    one of
-      {"series": [[v, v, ...], [v, v, ...]]}
-      [{"id": <any>, "values": [v, v, ...]}, ...]
-      [[v, v, ...], [v, v, ...]]
-  Output (default: answers.json, or argv[2]):
-      [{"index": 0, "id": <echoed if present>, "label": "rising",
-        "onset": 42}, ...]
-    "onset" is the 0-based index where the trend starts, or null for
-    flat series. For trends present from the start, onset is 0.
+Labels: sustained_rise, step_stable, spike_recovery, no_change,
+insufficient_data. Onset is when the baseline first departs.
 
-Method (stdlib only):
-  * Oscillation: linear detrend + smoothing, zero-crossing count and
-    autocorrelation peak (period estimate) on the detrended series.
-  * Trend/step/ramp: exhaustive piecewise least-squares search over the
-    change point k, comparing flat / linear / step / flat-then-linear
-    models by BIC.
-  * Oscillation onset: two-segment Gaussian (mean+variance) change-point
-    search (CUSUM-style likelihood), accepted only if it beats the
-    single-segment model by a clear margin.
-
-Usage: python3 main.py [input.json] [answers.json]
+Method (stdlib only, deterministic):
+  * Split off low inactive (floor) readings by the largest gap in
+    log-value space when a distinct low cluster exists.
+  * Apply insufficient-data rules A (<15 active readings) and
+    B (active span < 14 days) before any shape analysis.
+  * Median-smooth the active series (kills isolated glitches and
+    restart transients), then compare early vs late levels against a
+    robust noise scale; locate the departure with a piecewise
+    change-point search; distinguish a plateau (step) from a rise
+    that continues to the end, and a mid-series elevation that
+    recovers (spike).
+  * Rule C: a clear upward departure confined to the very end with
+    2-5 elevated readings over < 7 days is insufficient_data.
 """
 
 import json
 import math
+import os
 import sys
 
-LABELS = ("flat", "rising", "falling", "oscillating", "step_up", "step_down")
-
 
 # ---------------------------------------------------------------------------
-# Basic statistics helpers
+# Robust helpers
 # ---------------------------------------------------------------------------
 
-def mean(xs):
-    return sum(xs) / len(xs)
-
-
-def sse_about_mean(xs):
-    if not xs:
-        return 0.0
-    m = mean(xs)
-    return sum((v - m) ** 2 for v in xs)
-
-
-def linfit(xs):
-    """Least-squares fit y = a + b*t for t = 0..n-1. Returns (a, b, sse)."""
-    n = len(xs)
-    if n < 2:
-        return (xs[0] if xs else 0.0), 0.0, 0.0
-    mt = (n - 1) / 2.0
-    mx = mean(xs)
-    num = sum((t - mt) * (xs[t] - mx) for t in range(n))
-    den = sum((t - mt) ** 2 for t in range(n))
-    b = num / den if den > 0 else 0.0
-    a = mx - b * mt
-    sse = sum((xs[t] - (a + b * t)) ** 2 for t in range(n))
-    return a, b, sse
-
-
-def detrend(xs):
-    a, b, _ = linfit(xs)
-    return [xs[t] - (a + b * t) for t in range(len(xs))]
-
-
-def moving_average(xs, w):
-    if w <= 1 or len(xs) < w:
-        return list(xs)
-    out = []
-    half = w // 2
-    for i in range(len(xs)):
-        lo = max(0, i - half)
-        hi = min(len(xs), i + half + 1)
-        out.append(mean(xs[lo:hi]))
-    return out
-
-
-def zero_crossings(xs):
-    m = mean(xs)
-    signs = []
-    for v in xs:
-        if v > m:
-            signs.append(1)
-        elif v < m:
-            signs.append(-1)
-    return sum(1 for i in range(1, len(signs)) if signs[i] != signs[i - 1])
-
-
-def autocorr_series(xs, max_lag):
-    """Autocorrelation values for lags 0..max_lag."""
-    n = len(xs)
-    m = mean(xs)
-    denom = sum((v - m) ** 2 for v in xs)
-    if denom == 0:
-        return [0.0] * (max_lag + 1)
-    out = []
-    for lag in range(max_lag + 1):
-        num = sum((xs[t] - m) * (xs[t + lag] - m) for t in range(n - lag))
-        out.append(num / denom)
-    return out
-
-
-def autocorr_peak(xs):
-    """Period candidate from the autocorrelation shape: a true oscillation's
-    autocorrelation starts at 1, crosses zero near a quarter period, troughs
-    near half period and peaks again at the period. A step/ramp residual
-    stays positively autocorrelated for a long stretch, so it either never
-    crosses zero in range or peaks only at the boundary.
-    Returns (lag, value, half_value); lag 0 means no period found."""
-    n = len(xs)
-    if n < 16:
-        return 0, 0.0, 1.0
-    acs = autocorr_series(xs, n // 2)
-    # First zero crossing (quarter period).
-    z = None
-    for lag in range(2, n // 2 + 1):
-        if acs[lag] <= 0.0:
-            z = lag
-            break
-    if z is None:
-        return 0, 0.0, 1.0
-    # First local maximum after the crossing = period candidate.
-    best_lag, best_val = 0, -1.0
-    for lag in range(z + 1, n // 2 + 1):
-        if acs[lag] > best_val:
-            best_lag, best_val = lag, acs[lag]
-        if lag > z + 1 and acs[lag] < acs[lag - 1] and best_val >= 0.3:
-            best_lag, best_val = lag - 1, acs[lag - 1]
-            break
-    half_val = acs[best_lag // 2] if best_lag >= 2 else 1.0
-    return best_lag, best_val, half_val
-
-
-def bic(sse, n, params):
+def median(xs):
+    s = sorted(xs)
+    n = len(s)
     if n == 0:
-        return float("inf")
-    sse = max(sse, 1e-12)
-    return n * math.log(sse / n) + params * math.log(n)
+        return 0.0
+    return s[n // 2] if n % 2 else 0.5 * (s[n // 2 - 1] + s[n // 2])
+
+
+def quantile(sorted_xs, q):
+    if not sorted_xs:
+        return 0.0
+    i = min(len(sorted_xs) - 1, max(0, int(q * len(sorted_xs))))
+    return sorted_xs[i]
+
+
+def rolling_median(xs, w):
+    n = len(xs)
+    if w <= 1 or n == 0:
+        return list(xs)
+    half = w // 2
+    out = []
+    for i in range(n):
+        lo = max(0, i - half)
+        hi = min(n, i + half + 1)
+        out.append(median(xs[lo:hi]))
+    return out
+
+
+def noise_scale(vals):
+    """Robust per-reading noise from first differences."""
+    if len(vals) < 3:
+        return 0.0
+    diffs = [abs(vals[i + 1] - vals[i]) for i in range(len(vals) - 1)]
+    return median(diffs) / 0.954  # MAD of diffs -> sigma of one reading
 
 
 # ---------------------------------------------------------------------------
-# Change-point searches
+# Active / inactive split
 # ---------------------------------------------------------------------------
 
-def best_step(xs, min_seg=5):
-    """Two-mean model. Returns (sse, k, mean_before, mean_after)."""
-    n = len(xs)
-    best = (float("inf"), None, 0.0, 0.0)
-    for k in range(min_seg, n - min_seg + 1):
-        s = sse_about_mean(xs[:k]) + sse_about_mean(xs[k:])
-        if s < best[0]:
-            best = (s, k, mean(xs[:k]), mean(xs[k:]))
-    return best
+def active_mask(vals):
+    """Exclude a distinct low floor cluster, if one exists.
+
+    Looks for the largest multiplicative gap between consecutive sorted
+    values whose lower side holds at most 60% of the readings; a gap of
+    at least 2.5x marks everything below it inactive. Otherwise every
+    reading is active.
+    """
+    n = len(vals)
+    if n == 0:
+        return []
+    order = sorted(range(n), key=lambda i: vals[i])
+    best_gap, best_k = 0.0, None
+    for k in range(n - 1):
+        lo, hi = vals[order[k]], vals[order[k + 1]]
+        if lo <= 0:
+            continue
+        gap = hi / lo
+        if gap > best_gap and (k + 1) <= 0.6 * n:
+            best_gap, best_k = gap, k
+    mask = [True] * n
+    if best_k is not None and best_gap >= 2.5:
+        for k in range(best_k + 1):
+            mask[order[k]] = False
+    return mask
 
 
-def best_ramp(xs, min_seg=5):
-    """Flat-then-linear model. Returns (sse, k, slope_after)."""
-    n = len(xs)
-    best = (float("inf"), None, 0.0)
-    for k in range(min_seg, n - min_seg + 1):
-        _, b, sse_tail = linfit(xs[k:])
-        s = sse_about_mean(xs[:k]) + sse_tail
-        if s < best[0]:
-            best = (s, k, b)
-    return best
+# ---------------------------------------------------------------------------
+# Change-point search on the smoothed active series
+# ---------------------------------------------------------------------------
+
+def best_step_split(ts, ys):
+    """Index k minimising SSE of two-constant model (split before k)."""
+    n = len(ys)
+    if n < 4:
+        return None
+    pre = [0.0] * (n + 1)
+    pre2 = [0.0] * (n + 1)
+    for i, y in enumerate(ys):
+        pre[i + 1] = pre[i] + y
+        pre2[i + 1] = pre2[i] + y * y
+
+    def sse(a, b):
+        m = b - a
+        if m <= 0:
+            return 0.0
+        s = pre[b] - pre[a]
+        return (pre2[b] - pre2[a]) - s * s / m
+
+    best_k, best = None, None
+    for k in range(2, n - 1):
+        v = sse(0, k) + sse(k, n)
+        if best is None or v < best:
+            best, best_k = v, k
+    return best_k
 
 
-def gaussian_nll(xs):
-    """Negative log-likelihood (up to constants) of a Gaussian fit."""
-    n = len(xs)
+def linfit_slope(ts, ys):
+    n = len(ts)
     if n < 2:
-        return float("inf")
-    var = sse_about_mean(xs) / n
-    if var <= 0:
-        return -1e18
-    return 0.5 * n * math.log(var)
-
-
-def best_variance_change(xs, min_seg=8):
-    """Two-segment (mean+variance) model. Returns (nll, k)."""
-    n = len(xs)
-    best = (float("inf"), None)
-    for k in range(min_seg, n - min_seg + 1):
-        v = gaussian_nll(xs[:k]) + gaussian_nll(xs[k:])
-        if v < best[0]:
-            best = (v, k)
-    return best
+        return 0.0
+    mt = sum(ts) / n
+    my = sum(ys) / n
+    den = sum((t - mt) ** 2 for t in ts)
+    if den == 0:
+        return 0.0
+    return sum((t - mt) * (y - my) for t, y in zip(ts, ys)) / den
 
 
 # ---------------------------------------------------------------------------
 # Classifier
 # ---------------------------------------------------------------------------
 
-def sine_fit_r2(xs):
-    """Best R^2 of a sinusoid fit (A*sin + B*cos) to the detrended series,
-    searching periods around 4x the autocorrelation's first zero crossing
-    (quarter period). Returns (r2, period). Robust for segments holding
-    only ~1.5-2 cycles, where crossing counts and autocorrelation peaks
-    are weak."""
-    n = len(xs)
-    if n < 16:
-        return 0.0, 0
-    detr = detrend(xs)
-    total = sse_about_mean(detr)
-    if total <= 0:
-        return 0.0, 0
-    acs = autocorr_series(detr, n // 2)
-    z = None
-    for lag in range(2, n // 2 + 1):
-        if acs[lag] <= 0.0:
-            z = lag
-            break
-    if z is None:
-        return 0.0, 0
-    p0 = 4.0 * z
-    lo = max(6.0, 0.6 * p0)
-    hi = min(float(n), 1.7 * p0)
-    if hi <= lo:
-        return 0.0, 0
-    steps = 40
-    best_r2, best_p = 0.0, 0
-    m = mean(detr)
-    yc = [v - m for v in detr]
-    for s in range(steps + 1):
-        period = lo + (hi - lo) * s / steps
-        w = 2.0 * math.pi / period
-        ss = cc = sc = sy = cy = 0.0
-        for t in range(n):
-            sv = math.sin(w * t)
-            cv = math.cos(w * t)
-            ss += sv * sv
-            cc += cv * cv
-            sc += sv * cv
-            sy += sv * yc[t]
-            cy += cv * yc[t]
-        det = ss * cc - sc * sc
-        if abs(det) < 1e-12:
-            continue
-        a = (sy * cc - cy * sc) / det
-        b = (cy * ss - sy * sc) / det
-        explained = a * sy + b * cy
-        r2 = explained / total if total > 0 else 0.0
-        if r2 > best_r2:
-            best_r2, best_p = r2, period
-    return best_r2, best_p
+def classify(ts_all, vs_all):
+    if len(ts_all) != len(vs_all) or not ts_all:
+        return "insufficient_data", None
+    mask = active_mask(vs_all)
+    ta = [t for t, m in zip(ts_all, mask) if m]
+    va = [v for v, m in zip(vs_all, mask) if m]
+    na = len(ta)
 
+    # Rules A and B take precedence regardless of shape.
+    if na < 15:
+        return "insufficient_data", None
+    if ta[-1] - ta[0] < 14:
+        return "insufficient_data", None
 
-def oscillation_evidence(xs):
-    """Returns (is_oscillating, period, strength) for a series segment."""
-    n = len(xs)
-    if n < 16:
-        return False, 0, 0.0
-    detr = detrend(xs)
-    smooth = moving_average(detr, 3)
-    crossings = zero_crossings(smooth)
-    lag, ac, ac_half = autocorr_peak(detr)
-    detr_var = sse_about_mean(detr) / n
-    total_var = sse_about_mean(xs) / n
-    # Oscillation must carry a real share of the variance (not just noise
-    # wiggles on a strong trend), show repeated crossings consistent with
-    # the detected period (~2 crossings per period), a strong autocorrelation
-    # peak at the period, and a dip at half period (rules out step/ramp
-    # residuals, which stay positively autocorrelated at all lags).
-    var_share = detr_var / total_var if total_var > 0 else 0.0
-    expected_crossings = 2.0 * n / lag if lag > 0 else 0.0
-    crossings_ok = (
-        crossings >= 6
-        and expected_crossings > 0
-        and 0.4 * expected_crossings <= crossings <= 2.5 * expected_crossings
-    )
-    is_osc = crossings_ok and ac >= 0.35 and ac_half <= 0.15 and var_share >= 0.35
-    if not is_osc:
-        # Short segments may hold too few cycles for the crossing/peak
-        # criteria; a strong sinusoid fit is independent evidence.
-        r2, period = sine_fit_r2(xs)
-        if r2 >= 0.55 and crossings >= 3 and ac_half <= 0.15 and var_share >= 0.35:
-            is_osc = True
-            lag = int(round(period)) if period else lag
-            ac = max(ac, r2)
-    strength = ac * min(1.0, crossings / 10.0) * var_share
-    return is_osc, lag, strength
+    sm = rolling_median(va, 5 if na >= 25 else 3)
+    sigma = noise_scale(va)
+    # Level noise of a median over ~na/4 readings.
+    seg = max(4, na // 4)
+    early = median(sm[:seg])
+    late = median(sm[-seg:])
+    mid = sm[seg:-seg] if na > 2 * seg else sm
+    mid_peak = max(mid) if mid else early
+    lvl_sigma = sigma / math.sqrt(seg) if sigma > 0 else 0.0
+    # A level shift must clear both noise and a relative floor.
+    thresh = max(5.0 * lvl_sigma, 0.08 * max(early, 1e-9), 3.0 * sigma / math.sqrt(5))
 
+    def confirmed(onset_idx):
+        """Brief's confirmation: >=6 active before onset spanning >=10d,
+        >=7 at/after spanning >=14d."""
+        pre_t = ta[:onset_idx]
+        post_t = ta[onset_idx:]
+        return (len(pre_t) >= 6 and (pre_t[-1] - pre_t[0] >= 10 if pre_t else False)
+                and len(post_t) >= 7 and post_t[-1] - post_t[0] >= 14)
 
-def classify_series(xs):
-    """Returns (label, onset). Onset is None for flat."""
-    n = len(xs)
-    if n < 8:
-        return "flat", None
+    def rule_c():
+        """Clear upward departure only at the very end: 2-5 elevated
+        active readings (glitches excluded by smoothing), with
+        last_active - midpoint(last pre-departure, first elevated) < 7d."""
+        base = median(sm[: max(6, na - 6)])
+        thr = base + max(thresh, 0.25 * max(base, 1e-9))
+        k = na
+        while k > 0 and sm[k - 1] > thr:
+            k -= 1
+        tail = na - k
+        if 2 <= tail <= 5 and k >= 6:
+            mid_t = 0.5 * (ta[k - 1] + ta[k])
+            if ta[-1] - mid_t < 7:
+                return True
+        return False
 
-    total_sse = sse_about_mean(xs)
-    if total_sse <= 1e-12:
-        return "flat", None
+    rise = late - early
 
-    # --- oscillation first (it can hide under a mild trend) ---
-    is_osc, _period, _strength = oscillation_evidence(xs)
-    if is_osc:
-        # Onset: does a variance change point explain the series much
-        # better than one segment? If yes, oscillation starts there.
-        single_nll = gaussian_nll(xs)
-        two_nll, k = best_variance_change(xs)
-        onset = 0
-        if k is not None and single_nll - two_nll > 12.0:
-            # Confirm the tail really oscillates more than the head.
-            head_osc, _, head_s = oscillation_evidence(xs[:k]) if k >= 16 else (False, 0, 0.0)
-            tail_osc, _, tail_s = oscillation_evidence(xs[k:])
-            if tail_osc and tail_s >= head_s:
-                onset = k
-        return "oscillating", onset
+    def departure_idx(level_from, level_to, around):
+        """First index near `around` where the smoothed series departs
+        level_from toward level_to and stays departed."""
+        delta = max(0.6 * thresh, 0.08 * abs(level_to - level_from))
+        thr = level_from + delta if level_to > level_from else level_from - delta
+        i = around
+        if level_to > level_from:
+            while i > 0 and sm[i - 1] > thr:
+                i -= 1
+            while i < na - 1 and sm[i] <= thr:
+                i += 1
+        return i
 
-    # --- oscillation that only starts partway through ---
-    # Whole-series evidence can miss a late-starting oscillation; test the
-    # tail after the best variance change point.
-    single_nll = gaussian_nll(xs)
-    two_nll, k_var = best_variance_change(xs)
-    if k_var is not None and single_nll - two_nll > 12.0 and n - k_var >= 24:
-        tail_osc, _, tail_s = oscillation_evidence(xs[k_var:])
-        head_osc, _, head_s = (
-            oscillation_evidence(xs[:k_var]) if k_var >= 24 else (False, 0, 0.0)
-        )
-        if tail_osc and (not head_osc or tail_s > head_s):
-            return "oscillating", k_var
+    # --- Mid-series spike that recovers -------------------------------------
+    if mid_peak - early > max(thresh, 0.3 * max(early, 1e-9)):
+        # Elevation must be multi-reading / multi-day and recover toward
+        # the local pre-spike baseline (recurring operating levels can
+        # make the global early level unrepresentative).
+        pk = sm.index(mid_peak)
+        half = early + 0.5 * (mid_peak - early)
+        a = pk
+        while a > 0 and sm[a - 1] > half:
+            a -= 1
+        b = pk
+        while b < na - 1 and sm[b + 1] > half:
+            b += 1
+        local_base = median(sm[max(0, a - 20):a]) if a >= 3 else early
+        post_base = median(sm[b + 1:b + 21]) if b + 1 < na else late
+        recovered = post_base - local_base <= 0.5 * (mid_peak - local_base)
+        if b - a + 1 >= 3 and ta[b] - ta[a] >= 2 and recovered and b < na - 3:
+            onset_idx = departure_idx(local_base, mid_peak, a)
+            if confirmed(onset_idx):
+                return "spike_recovery", ta[onset_idx]
+            return "no_change", None
 
-    # --- piecewise model comparison by BIC ---
-    _, slope, sse_lin = linfit(xs)
-    sse_step, k_step, m_before, m_after = best_step(xs)
-    sse_ramp, k_ramp, slope_after = best_ramp(xs)
+    # --- No significant late elevation --------------------------------------
+    if rise <= thresh:
+        if rule_c():
+            return "insufficient_data", None
+        return "no_change", None
 
-    candidates = [
-        (bic(total_sse, n, 2), "flat"),
-        (bic(sse_lin, n, 3), "linear"),
-        (bic(sse_step, n, 4), "step"),
-        (bic(sse_ramp, n, 5), "ramp"),
-    ]
-    candidates.sort(key=lambda c: c[0])
-    best_model = candidates[0][1]
+    # --- Upward change: shape first, then onset ------------------------------
+    k = best_step_split(ta, sm)
+    if k is None:
+        return "no_change", None
+    pre_level = median(sm[:k]) if k >= 2 else early
+    post_level = median(sm[k:]) if na - k >= 2 else late
+    shift = post_level - pre_level
 
-    if best_model == "flat":
-        return "flat", None
-    if best_model == "linear":
-        return ("rising" if slope > 0 else "falling"), 0
-    if best_model == "step":
-        return ("step_up" if m_after > m_before else "step_down"), k_step
-    # ramp: flat, then trend from k_ramp
-    return ("rising" if slope_after > 0 else "falling"), k_ramp
+    # Step (plateau) vs sustained rise, judged on the group after the
+    # split: a step's transition is over well before the middle of the
+    # post group, so middle and end share a plateau; a sustained rise
+    # keeps climbing to the end.
+    post_t = ta[k:]
+    post_v = sm[k:]
+    m = len(post_v)
+    mid_post = median(post_v[int(0.4 * m):int(0.65 * m) + 1])
+    end_post = median(post_v[-max(3, m // 5):])
+    slope2 = linfit_slope(post_t[m // 2:], post_v[m // 2:])
+    span2 = post_t[-1] - post_t[m // 2]
+    still_rising = (end_post - mid_post > max(thresh, 0.3 * rise)
+                    and slope2 * span2 > 0.4 * (end_post - mid_post))
+
+    sigma_sm = sigma / math.sqrt(5) if sigma > 0 else 0.0
+    if still_rising:
+        # Onset: first sustained departure from the pre level.
+        thr = pre_level + max(2.5 * sigma_sm, 0.04 * (late - pre_level))
+        onset_idx = k
+        while onset_idx > 0 and sm[onset_idx - 1] > thr:
+            onset_idx -= 1
+        while onset_idx < na - 1 and sm[onset_idx] <= thr:
+            onset_idx += 1
+    else:
+        # Step: onset is when the transition begins. Fit a
+        # constant -> linear ramp -> constant model over candidate
+        # (start, end) pairs around the split and take the best
+        # start; an abrupt step fits a near-zero-length ramp at the
+        # jump, a finite ramp fits its true start.
+        def crossing(frac):
+            thr = pre_level + frac * shift
+            i = k
+            while i > 0 and sm[i - 1] > thr:
+                i -= 1
+            while i < na - 1 and sm[i] <= thr:
+                i += 1
+            return i
+        i05, i50, i95 = crossing(0.05), crossing(0.5), crossing(0.95)
+        # Prefix sums for O(1) segment SSE (constant and linear).
+        pt = [0.0] * (na + 1); py = [0.0] * (na + 1)
+        ptt = [0.0] * (na + 1); pty = [0.0] * (na + 1); pyy = [0.0] * (na + 1)
+        for i in range(na):
+            pt[i + 1] = pt[i] + ta[i]; py[i + 1] = py[i] + sm[i]
+            ptt[i + 1] = ptt[i] + ta[i] * ta[i]
+            pty[i + 1] = pty[i] + ta[i] * sm[i]
+            pyy[i + 1] = pyy[i] + sm[i] * sm[i]
+
+        def sse_const(a, b):
+            m = b - a
+            if m <= 0:
+                return 0.0
+            s = py[b] - py[a]
+            return (pyy[b] - pyy[a]) - s * s / m
+
+        def sse_lin(a, b):
+            m = b - a
+            if m < 2:
+                return 0.0
+            st, sy = pt[b] - pt[a], py[b] - py[a]
+            stt, sty, syy = ptt[b] - ptt[a], pty[b] - pty[a], pyy[b] - pyy[a]
+            den = m * stt - st * st
+            if den <= 0:
+                return sse_const(a, b)
+            slope = (m * sty - st * sy) / den
+            inter = (sy - slope * st) / m
+            return syy - 2 * inter * sy - 2 * slope * sty + m * inter * inter + 2 * inter * slope * st + slope * slope * stt
+
+        def candidates(lo, hi):
+            lo, hi = max(2, lo), min(na - 2, hi)
+            if hi <= lo:
+                return [lo]
+            step = max(1, (hi - lo) // 40)
+            return list(range(lo, hi + 1, step))
+
+        best = None
+        onset_idx, best_e = i50, i50
+        for o in candidates(i05 - 2, i50):
+            for e in candidates(i50, i95 + 2):
+                if e < o:
+                    continue
+                v = sse_const(0, o) + sse_lin(o, e) + sse_const(e, na)
+                if best is None or v < best:
+                    best, onset_idx, best_e = v, o, e
+        # If most of the shift happens in one short jump (an abrupt
+        # step, possibly after drift or an operating-level change
+        # that the ramp fit mistook for a ramp start), the onset is
+        # that jump, not the fitted ramp start.
+        jump_i, jump_v = None, 0.0
+        for i in range(max(2, i05 - 2), min(na, i95 + 3)):
+            dv = sm[i] - sm[i - 2]
+            if dv > jump_v:
+                jump_v, jump_i = dv, i
+        if jump_i is not None and jump_v >= 0.4 * shift:
+            onset_idx = jump_i - 2
+
+    if not confirmed(onset_idx):
+        if rule_c():
+            return "insufficient_data", None
+        # A change too close to the start/end to confirm counts as
+        # no confirmed change (ambiguous 6-reading / 7-14d cases are
+        # excluded by the brief, so do not claim a label for them).
+        return "no_change", None
+
+    onset_t = ta[onset_idx]
+    if still_rising:
+        return "sustained_rise", onset_t
+    return "step_stable", onset_t
 
 
 # ---------------------------------------------------------------------------
 # I/O
 # ---------------------------------------------------------------------------
 
-def load_series(path):
-    """Returns list of (id_or_None, [floats])."""
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    items = None
-    if isinstance(data, dict):
-        for key in ("series", "data", "signals", "values"):
-            if key in data and isinstance(data[key], list):
-                items = data[key]
-                break
-        if items is None:
-            raise ValueError("input object has no recognised series list")
-    elif isinstance(data, list):
-        items = data
-    else:
-        raise ValueError("unrecognised input format")
-
-    out = []
-    for item in items:
-        if isinstance(item, dict):
-            values = None
-            for key in ("values", "series", "data", "signal", "y"):
-                if key in item and isinstance(item[key], list):
-                    values = item[key]
-                    break
-            if values is None:
-                raise ValueError("series object has no recognised values list")
-            out.append((item.get("id"), [float(v) for v in values]))
-        elif isinstance(item, list):
-            out.append((None, [float(v) for v in item]))
-        else:
-            raise ValueError("unrecognised series entry")
-    return out
-
-
 def main(argv):
-    in_path = argv[1] if len(argv) > 1 else "input.json"
-    out_path = argv[2] if len(argv) > 2 else "answers.json"
-    series = load_series(in_path)
-    answers = []
-    for i, (sid, values) in enumerate(series):
-        label, onset = classify_series(values)
-        entry = {"index": i, "label": label, "onset": onset}
-        if sid is not None:
-            entry["id"] = sid
-        answers.append(entry)
-    with open(out_path, "w", encoding="utf-8") as f:
-        json.dump(answers, f, indent=2)
-    print(f"classified {len(answers)} series -> {out_path}")
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    files = []
+    if os.path.isdir(in_dir):
+        files = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
+    if not files and len(argv) > 1:
+        files = [os.path.basename(argv[1])]
+        in_dir = os.path.dirname(os.path.abspath(argv[1]))
+    os.makedirs(out_dir, exist_ok=True)
+    for name in files:
+        with open(os.path.join(in_dir, name), "r", encoding="utf-8") as fh:
+            data = json.loads(fh.read().strip().splitlines()[0])
+        ts = [float(x) for x in data["timestamps"]]
+        vs = [float(x) for x in data["values"]]
+        label, onset = classify(ts, vs)
+        if onset is not None:
+            onset = min(max(onset, ts[0]), ts[-1])
+        out = {"label": label, "onset_time": onset}
+        stem = name[:-3] if name.endswith(".in") else name
+        with open(os.path.join(out_dir, stem + ".out"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(out) + "\n")
 
 
 if __name__ == "__main__":
